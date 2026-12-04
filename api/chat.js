@@ -3,7 +3,7 @@
 const ALLOWED_ORIGINS = [
   "https://giing.mobie.in",
   "http://giing.mobie.in",
-  "http://localhost:3000"
+  "https://api-giing.vercel.app](https://api-giing.vercel.app"
 ];
 
 // Rate limiter ringan di memori (maks 12 request/menit per IP)
