@@ -1,4 +1,4 @@
-// api/chat.js — Vercel Serverless v4.0 Turbo Parallel Multi-AI
+// api/chat.js — Vercel Serverless v5.0 Parallel AI Collaborator
 
 const ALLOWED = [
   "https://giing.mobie.in",
@@ -14,10 +14,10 @@ function checkAntiSpam(ip, fp) {
   const r = ipHits.get(ip) || { c: 0, t: now + 60000 };
   if (now > r.t) { r.c = 1; r.t = now + 60000; } else { r.c++; }
   ipHits.set(ip, r);
-  if (r.c > 15) return "Terlalu banyak permintaan. Tunggu 1 menit.";
+  if (r.c > 16) return "Terlalu banyak permintaan. Tunggu 1 menit.";
 
   const last = recentReq.get(fp) || 0;
-  if (now - last < 3000) return "Permintaan ganda terdeteksi. Tunggu 3 detik.";
+  if (now - last < 2500) return "Permintaan ganda terdeteksi. Tunggu sebentar.";
   recentReq.set(fp, now);
   if (recentReq.size > 300) recentReq.clear();
   return null;
@@ -53,26 +53,26 @@ function parseAIJson(raw) {
 async function callGemini(prompt) {
   const key = process.env.GEMINI_API_KEY;
   if (!key) throw new Error("NO_KEY");
-  const models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"];
+  const attempts = [
+    { model: "gemini-2.5-flash", noThink: true },
+    { model: "gemini-2.5-flash-lite", noThink: true },
+    { model: "gemini-2.0-flash", noThink: false }
+  ];
   let lastErr = "Gemini gagal";
 
-  for (const model of models) {
+  for (const a of attempts) {
     try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
-      const genCfg = {
-        temperature: 0.8,
-        maxOutputTokens: 2400,
-        responseMimeType: "application/json"
-      };
-      // Matikan thinking budget di 2.5 agar respon 3x lebih cepat & JSON tidak terpotong
-      if (model.includes("2.5")) genCfg.thinkingConfig = { thinkingBudget: 0 };
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${a.model}:generateContent?key=${key}`;
+      const genCfg = { temperature: 0.82, maxOutputTokens: 2600, responseMimeType: "application/json" };
+      if (a.noThink) genCfg.thinkingConfig = { thinkingBudget: 0 };
 
       const d = await postJSON(url, {}, {
-        contents: [{ parts: [{ text: "Kamu pakar strategi konten viral Indonesia & psikologi retensi 3 detik. Pahami maksud asli pengguna dengan mendalam. Balas HANYA JSON valid.\n\n" + prompt }] }],
+        contents: [{ parts: [{ text: "Kamu Creative Director konten viral Indonesia. Pahami nuansa topik secara akurat (vlog santai jangan dijadikan ceramah bisnis!). Balas HANYA JSON valid.\n\n" + prompt }] }],
         generationConfig: genCfg
       }, 13000);
 
-      const txt = d.candidates?.[0]?.content?.parts?.[0]?.text;
+      const parts = d.candidates?.[0]?.content?.parts || [];
+      const txt = parts.map(p => p.text || "").join("").trim();
       return { name: "Gemini Turbo", data: parseAIJson(txt) };
     } catch (e) { lastErr = e.message; }
   }
@@ -84,23 +84,19 @@ async function callGroq(prompt) {
   if (!key) throw new Error("NO_KEY");
   const models = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"];
   let lastErr = "Groq gagal";
-
   for (const model of models) {
     try {
       const d = await postJSON(
         "https://api.groq.com/openai/v1/chat/completions",
         { Authorization: "Bearer " + key },
         {
-          model,
-          temperature: 0.78,
-          max_tokens: 1800,
+          model, temperature: 0.8, max_tokens: 2000,
           response_format: { type: "json_object" },
           messages: [
-            { role: "system", content: "Kamu copywriter hook viral 3 detik Indonesia yang tajam, singkat (11-17 kata), dan emosional. Balas hanya JSON murni." },
+            { role: "system", content: "Kamu copywriter hook viral 3 detik Indonesia (9-14 kata per hook, natural siap ucap TTS). Balas HANYA JSON valid." },
             { role: "user", content: prompt }
           ]
-        },
-        11000
+        }, 11000
       );
       return { name: "Groq Llama", data: parseAIJson(d.choices?.[0]?.message?.content) };
     } catch (e) { lastErr = e.message; }
@@ -111,9 +107,12 @@ async function callGroq(prompt) {
 async function callOpenRouter(prompt) {
   const key = process.env.OPENROUTER_API_KEY;
   if (!key) throw new Error("NO_KEY");
-  const models = ["openrouter/free", "meta-llama/llama-3.3-70b-instruct:free", "google/gemma-3-27b-it:free"];
+  const models = [
+    "openrouter/free",
+    "google/gemma-3-27b-it:free",
+    "meta-llama/llama-3.3-70b-instruct:free"
+  ];
   let lastErr = "OpenRouter gagal";
-
   for (const model of models) {
     try {
       const d = await postJSON(
@@ -124,15 +123,12 @@ async function callOpenRouter(prompt) {
           "X-Title": "Giing Hook Studio"
         },
         {
-          model,
-          max_tokens: 1800,
-          temperature: 0.78,
+          model, max_tokens: 2000, temperature: 0.8,
           messages: [
-            { role: "system", content: "Balas HANYA JSON valid berbahasa Indonesia tanpa teks pembuka atau penutup." },
+            { role: "system", content: "Balas HANYA JSON murni berbahasa Indonesia tanpa markdown atau teks tambahan." },
             { role: "user", content: prompt }
           ]
-        },
-        13000
+        }, 13000
       );
       return { name: "OpenRouter AI", data: parseAIJson(d.choices?.[0]?.message?.content) };
     } catch (e) { lastErr = e.message; }
@@ -146,14 +142,12 @@ async function callDeepSeek(prompt, userKey) {
     "https://api.deepseek.com/v1/chat/completions",
     { Authorization: "Bearer " + userKey },
     {
-      model: "deepseek-chat",
-      max_tokens: 1800,
+      model: "deepseek-chat", max_tokens: 2000,
       messages: [
         { role: "system", content: "Balas HANYA JSON valid berbahasa Indonesia." },
         { role: "user", content: prompt }
       ]
-    },
-    14000
+    }, 14000
   );
   return { name: "DeepSeek BYOK", data: parseAIJson(d.choices?.[0]?.message?.content) };
 }
@@ -178,12 +172,17 @@ function mergeParallelResults(results) {
     mergedHooks.push({
       label: pick.label || `Hook Psikologis #${i + 1}`,
       text: String(pick.text || "").trim(),
-      intonation: pick.intonation || hB?.intonation || "Tekankan kata pertama dengan jeda tegas.",
-      visual: pick.visual || hB?.visual || "Tampilkan 3 kata kunci kontras di tengah layar detik ke-1.",
+      intonation: pick.intonation || hB?.intonation || "Tekankan kata kunci pertama dengan artikulasi jelas.",
+      visual: pick.visual || hB?.visual || "Mulai langsung pada aksi utama + teks 3 kata kontras.",
       script: bestScript,
       by: srcA.name
     });
   }
+
+  const tags = Array.from(new Set([
+    ...(Array.isArray(primary.data.hashtags) ? primary.data.hashtags : []),
+    ...(Array.isArray(partner.data.hashtags) ? partner.data.hashtags : [])
+  ])).slice(0, 10);
 
   return {
     providers: results.map(r => r.name),
@@ -193,6 +192,7 @@ function mergeParallelResults(results) {
       audience: primary.data.audience || partner.data.audience || "",
       emotion: partner.data.emotion || primary.data.emotion || "",
       angle: primary.data.angle || partner.data.angle || "",
+      hashtags: tags,
       hooks: mergedHooks
     }
   };
@@ -208,7 +208,7 @@ module.exports = async (req, res) => {
   if (req.method === "GET") {
     return res.status(200).json({
       status: "ONLINE",
-      version: "4.0-turbo-parallel",
+      version: "5.0-collab-viral-engine",
       endpoint: "/api/chat",
       keys_detected: {
         groq: Boolean(process.env.GROQ_API_KEY),
@@ -221,8 +221,7 @@ module.exports = async (req, res) => {
 
   let body = req.body || {};
   if (typeof body === "string") { try { body = JSON.parse(body); } catch { body = {}; } }
-
-  const prompt = String(body.prompt || body.messages?.[body.messages.length - 1]?.content || "").slice(0, 3200).trim();
+  const prompt = String(body.prompt || body.messages?.[body.messages.length - 1]?.content || "").slice(0, 3400).trim();
   if (!prompt) return res.status(400).json({ error: "Prompt kosong." });
 
   const ip = (req.headers["x-forwarded-for"] || "anon").split(",")[0].trim();
@@ -242,8 +241,6 @@ module.exports = async (req, res) => {
   const winners = settled.filter(s => s.status === "fulfilled").map(s => s.value);
   const errs = settled.filter(s => s.status === "rejected").map(s => s.reason?.message || "err");
 
-  if (!winners.length) {
-    return res.status(502).json({ error: errs.join(" | ") });
-  }
+  if (!winners.length) return res.status(502).json({ error: errs.join(" | ") });
   return res.status(200).json(mergeParallelResults(winners));
 };
