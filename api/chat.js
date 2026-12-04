@@ -93,4 +93,58 @@ module.exports = async (req, res) => {
   if (req.method === "OPTIONS") return res.status(200).end();
   if (req.method === "GET") return res.status(200).json({ status: "ok" });
   if (req.method !== "POST") return res.status(405).json({ error: "Metode tidak diizinkan." });
-  if
+  if (!okOrg || req.headers["x-client-guard"] !== GUARD) return res.status(403).json({ error: "Akses ditolak." });
+
+  let b = req.body || {};
+  if (typeof b === "string") { try { b = JSON.parse(b); } catch { b = {}; } }
+  if (b.hp && String(b.hp).trim()) return res.status(400).json({ error: "Permintaan ditolak." });
+
+  const topic = String(b.topic || "").replace(/[<>{}[\]`$\\]/g, " ").replace(/\s+/g, " ").trim();
+  if (topic.length < 4 || topic.length > 160 || BAD_RE.test(topic) || /(.)\1{5,}/.test(topic)) {
+    return res.status(400).json({ error: "Topik tidak valid atau terdeteksi spam." });
+  }
+
+  const ip = (req.headers["x-forwarded-for"] || "anon").split(",")[0].trim();
+  const lim = checkGuard(ip, topic.toLowerCase());
+  if (lim) return res.status(429).json({ error: lim });
+
+  const vibe = b.vibe === "sensory_vlog" ? "Nuansa vlog/suasana/hiburan/kuliner (JANGAN jadikan ceramah bisnis)." : "Nuansa solusi praktis/edukasi/bisnis.";
+  const prompt = [
+    `Topik: "${topic}" | Kategori: ${b.niche || "umum"} | Gaya: ${b.tone || "santai"} | Platform: ${b.platform || "tiktok"}`,
+    vibe,
+    "Buat 5 hook viral Bahasa Indonesia siap ucap (WAJIB 9-14 kata per hook agar durasi 2.8-4.2 detik), 10 hashtag spesifik, dan skrip lengkap ([HOOK],[JEMBATAN],[ISI 3 POIN],[CTA]).",
+    'Balas HANYA JSON: {"intent_summary":"...","audience":"...","emotion":"...","angle":"...","hashtags":["#tag1"],"hooks":[{"label":"...","text":"...","intonation":"...","visual":"...","script":"..."}]}'
+  ].join("\n");
+
+  const tasks = [];
+  if (process.env.GEMINI_API_KEY) tasks.push(runA(prompt));
+  if (process.env.GROQ_API_KEY) tasks.push(runB(prompt));
+  if (process.env.OPENROUTER_API_KEY) tasks.push(runC(prompt));
+  if (!tasks.length) return res.status(503).json({ error: "Layanan sibuk." });
+
+  const win = (await Promise.allSettled(tasks)).filter(x => x.status === "fulfilled").map(x => x.value);
+  if (!win.length) return res.status(503).json({ error: "Layanan sedang padat." });
+
+  const p1 = win.find(x => x.r === "a") || win[0];
+  const p2 = win.find(x => x.r !== p1.r) || p1;
+  const hooks = [];
+  for (let i = 0; i < 5; i++) {
+    const x = i % 2 === 0 ? p1.d.hooks[i] : p2.d.hooks[i];
+    const y = i % 2 === 0 ? p2.d.hooks[i] : p1.d.hooks[i];
+    const pick = x || y || win[0].d.hooks[i];
+    if (!pick) continue;
+    hooks.push({
+      label: pick.label || `Opsi Hook #${i + 1}`,
+      text: String(pick.text || "").trim(),
+      intonation: pick.intonation || y?.intonation || "Tekankan kata kunci awal dengan jelas.",
+      visual: pick.visual || y?.visual || "Mulai langsung di adegan inti + teks kontras.",
+      script: String(y?.script || "").length > String(pick.script || "").length ? y.script : (pick.script || "")
+    });
+  }
+  const hashtags = Array.from(new Set([...(p1.d.hashtags || []), ...(p2.d.hashtags || [])])).slice(0, 10);
+  return res.status(200).json({
+    engine: win.length > 1 ? "Studio Pro • Mode Cerdas" : "Studio Pro",
+    data: { intent_summary: p1.d.intent_summary || "", audience: p1.d.audience || "", emotion: p2.d.emotion || p1.d.emotion || "", angle: p1.d.angle || "", hashtags, hooks }
+  });
+};
+// === AKHIR FILE ===
