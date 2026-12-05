@@ -1,4 +1,4 @@
-// api/chat.js — Audit Patch (Anti-504 + Strict Whitelist + Stealth)
+// api/chat.js — v6 Stealth Guard + Context & Caption Variation Engine
 const ORIGIN_OK = /^https?:\/\/(www\.)?giing\.mobie\.in$/i;
 const GUARD = "gng-hk-26";
 const NICHE_OK = new Set(["umum", "jualan", "edukasi", "gaming", "cerita"]);
@@ -13,7 +13,7 @@ function checkGuard(ip, fp) {
   if (now > r.mt) { r.m = 0; r.mt = now + 6e4; }
   if (now > r.ht) { r.h = 0; r.ht = now + 36e5; }
   if (now - r.last < 7000) return "Tunggu beberapa detik sebelum mencoba lagi.";
-  if (r.fp === fp && now - r.fpt < 18000) return "Topik yang sama baru saja diproses.";
+  if (r.fp === fp && now - r.fpt < 18000) return "Konteks yang sama baru saja diproses.";
   if (r.m >= 5) return "Batas kecepatan tercapai. Tunggu 1 menit.";
   if (r.h >= 25) return "Batas pemakaian jam ini tercapai.";
   r.last = now; r.m++; r.h++; r.fp = fp; r.fpt = now;
@@ -26,7 +26,12 @@ async function postJSON(url, headers, body, ms = 6800) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), ms);
   try {
-    const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body), signal: ctrl.signal });
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+      signal: ctrl.signal
+    });
     const d = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error("HTTP " + res.status);
     return d;
@@ -46,12 +51,12 @@ const toTagArr = v => Array.isArray(v) ? v : typeof v === "string" ? v.split(/[\
 
 async function runA(p) {
   const k = process.env.GEMINI_API_KEY; if (!k) throw new Error("0");
-  for (const [m, nt, ms] of [["gemini-2.5-flash", 1, 4600], ["gemini-2.0-flash", 0, 2600]]) {
+  for (const [m, nt, ms] of [["gemini-2.5-flash", 1, 5000], ["gemini-2.0-flash", 0, 2400]]) {
     try {
-      const g = { temperature: 0.8, maxOutputTokens: 2200, responseMimeType: "application/json" };
+      const g = { temperature: 0.82, maxOutputTokens: 2400, responseMimeType: "application/json" };
       if (nt) g.thinkingConfig = { thinkingBudget: 0 };
       const d = await postJSON(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${k}`, {}, {
-        contents: [{ parts: [{ text: "Creative Director konten Indonesia. Balas HANYA JSON valid.\n\n" + p }] }],
+        contents: [{ parts: [{ text: "Kamu Creative Director konten media sosial Indonesia. Pahami konteks Inggris/Indonesia dengan akurat. Balas HANYA JSON valid.\n\n" + p }] }],
         generationConfig: g
       }, ms);
       return { r: "a", d: parseJ((d.candidates?.[0]?.content?.parts || []).map(x => x.text || "").join("")) };
@@ -62,10 +67,10 @@ async function runA(p) {
 
 async function runB(p) {
   const k = process.env.GROQ_API_KEY; if (!k) throw new Error("0");
-  for (const [m, ms] of [["llama-3.3-70b-versatile", 4200], ["llama-3.1-8b-instant", 2600]]) {
+  for (const [m, ms] of [["llama-3.3-70b-versatile", 4500], ["llama-3.1-8b-instant", 2400]]) {
     try {
       const d = await postJSON("https://api.groq.com/openai/v1/chat/completions", { Authorization: "Bearer " + k }, {
-        model: m, temperature: 0.8, max_tokens: 1800, response_format: { type: "json_object" },
+        model: m, temperature: 0.8, max_tokens: 2000, response_format: { type: "json_object" },
         messages: [{ role: "system", content: "Balas HANYA JSON valid Bahasa Indonesia." }, { role: "user", content: p }]
       }, ms);
       return { r: "b", d: parseJ(d.choices?.[0]?.message?.content) };
@@ -78,8 +83,35 @@ async function runC(p) {
   const k = process.env.OPENROUTER_API_KEY; if (!k) throw new Error("0");
   const d = await postJSON("https://openrouter.ai/api/v1/chat/completions", {
     Authorization: "Bearer " + k, "HTTP-Referer": "https://giing.mobie.in", "X-Title": "Creator Studio"
-  }, { model: "openrouter/free", max_tokens: 1800, temperature: 0.8, messages: [{ role: "system", content: "Balas HANYA JSON valid Bahasa Indonesia." }, { role: "user", content: p }] }, 6800);
+  }, {
+    model: "openrouter/free", max_tokens: 2000, temperature: 0.8,
+    messages: [{ role: "system", content: "Balas HANYA JSON valid Bahasa Indonesia." }, { role: "user", content: p }]
+  }, 6800);
   return { r: "c", d: parseJ(d.choices?.[0]?.message?.content) };
+}
+
+function buildPrompt(topic, niche, tone, plat, vibe, isCtx) {
+  if (isCtx) {
+    return [
+      "KONTEKS SUMBER (Pengumuman/Caption Inggris atau Indonesia):",
+      `"""\n${topic}\n"""`,
+      `Target: Kategori ${niche} | Gaya ${tone} | Platform ${plat}.`,
+      "TUGAS: Pahami semua fakta penting (nama event, skin/hadiah/fitur eksklusif, tanggal, kota/lokasi, dan hashtag resmi).",
+      "Buat 5 VARIASI KONTEN Bahasa Indonesia yang berbeda sudut pandang (1. Hype & Countdown, 2. Spotlight Item/Skin/Fitur Utama, 3. Pride Lokasi/Momen Spesial, 4. Pertanyaan Komunitas/Debat, 5. Call-Out Target Fans).",
+      "ATURAN KETAT:",
+      "- 'text' = Hook lisan 9-14 kata siap ucap TTS (2.8-4.1 detik), natural, berenergi, tanpa emoji berlebihan.",
+      "- 'script' = Variasi caption/skrip lengkap siap posting ([HOOK], [CAPTION VARIASI], [CTA]) yang WAJIB mempertahankan fakta penting & hashtag resmi dari konteks sumber.",
+      "- 'hashtags' = Gabungkan semua hashtag resmi dari konteks sumber + hashtag relevan Indonesia (maks 10).",
+      'Balas HANYA JSON: {"intent_summary":"...","audience":"...","emotion":"...","angle":"...","hashtags":["#tag1"],"hooks":[{"label":"...","text":"...","intonation":"...","visual":"...","script":"..."}]}'
+    ].join("\n");
+  }
+  const vNote = vibe === "sensory_vlog" ? "Nuansa vlog/suasana/hiburan/kuliner (JANGAN jadikan ceramah bisnis)." : "Nuansa solusi praktis/edukasi/bisnis.";
+  return [
+    `Topik: "${topic}" | Kategori: ${niche} | Gaya: ${tone} | Platform: ${plat}`,
+    vNote,
+    "Buat 5 hook viral Bahasa Indonesia siap ucap (WAJIB 9-14 kata per hook, durasi 2.8-4.1 detik), 10 hashtag spesifik, dan skrip lengkap ([HOOK],[JEMBATAN],[ISI 3 POIN],[CTA]).",
+    'Balas HANYA JSON: {"intent_summary":"...","audience":"...","emotion":"...","angle":"...","hashtags":["#tag1"],"hooks":[{"label":"...","text":"...","intonation":"...","visual":"...","script":"..."}]}'
+  ].join("\n");
 }
 
 module.exports = async (req, res) => {
@@ -99,27 +131,27 @@ module.exports = async (req, res) => {
   if (typeof b === "string") { try { b = JSON.parse(b); } catch { b = {}; } }
   if (b.hp && String(b.hp).trim()) return res.status(400).json({ error: "Permintaan ditolak." });
 
-  const topic = String(b.topic || "").replace(/[<>{}[\]`$\\]/g, " ").replace(/\s+/g, " ").trim();
-  if (topic.length < 4 || topic.length > 160 || BAD_RE.test(topic) || /(.)\1{5,}/.test(topic)) {
-    return res.status(400).json({ error: "Topik tidak valid atau terdeteksi spam." });
+  const topic = String(b.topic || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/[<>{}[\]`$\\]/g, " ")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  if (topic.length < 4 || topic.length > 1200 || BAD_RE.test(topic) || /(.)\1{6,}/.test(topic)) {
+    return res.status(400).json({ error: "Input tidak valid atau terdeteksi spam." });
   }
 
   const niche = NICHE_OK.has(b.niche) ? b.niche : "umum";
   const tone = TONE_OK.has(b.tone) ? b.tone : "santai";
   const plat = PLAT_OK.has(b.platform) ? b.platform : "tiktok";
-  const vibe = b.vibe === "sensory_vlog" ? "Nuansa vlog/suasana/hiburan/kuliner (JANGAN jadikan ceramah bisnis)." : "Nuansa solusi praktis/edukasi/bisnis.";
+  const isCtx = Boolean(b.isContext) || topic.length > 85 || topic.includes("\n");
 
   const ip = (req.headers["x-forwarded-for"] || "anon").split(",")[0].trim();
-  const lim = checkGuard(ip, topic.toLowerCase());
+  const lim = checkGuard(ip, topic.slice(0, 90).toLowerCase());
   if (lim) return res.status(429).json({ error: lim });
 
-  const prompt = [
-    `Topik: "${topic}" | Kategori: ${niche} | Gaya: ${tone} | Platform: ${plat}`,
-    vibe,
-    "Buat 5 hook viral Bahasa Indonesia siap ucap (WAJIB 9-14 kata per hook, durasi 2.8-4.1 detik), 10 hashtag spesifik, dan skrip lengkap ([HOOK],[JEMBATAN],[ISI 3 POIN],[CTA]).",
-    'Balas HANYA JSON: {"intent_summary":"...","audience":"...","emotion":"...","angle":"...","hashtags":["#tag1"],"hooks":[{"label":"...","text":"...","intonation":"...","visual":"...","script":"..."}]}'
-  ].join("\n");
-
+  const prompt = buildPrompt(topic, niche, tone, plat, b.vibe, isCtx);
   const tasks = [];
   if (process.env.GEMINI_API_KEY) tasks.push(runA(prompt));
   if (process.env.GROQ_API_KEY) tasks.push(runB(prompt));
@@ -138,17 +170,24 @@ module.exports = async (req, res) => {
     const pick = x || y || win[0].d.hooks[i];
     if (!pick) continue;
     hooks.push({
-      label: pick.label || `Opsi Hook #${i + 1}`,
+      label: pick.label || `Variasi #${i + 1}`,
       text: String(pick.text || "").trim(),
       intonation: pick.intonation || y?.intonation || "Tekankan kata kunci awal dengan jelas.",
-      visual: pick.visual || y?.visual || "Mulai langsung di adegan inti + teks kontras.",
+      visual: pick.visual || y?.visual || "Mulai langsung pada adegan/visual paling ikonik + teks besar.",
       script: String(y?.script || "").length > String(pick.script || "").length ? y.script : (pick.script || "")
     });
   }
   const hashtags = Array.from(new Set([...toTagArr(p1.d.hashtags), ...toTagArr(p2.d.hashtags)])).slice(0, 10);
   return res.status(200).json({
     engine: win.length > 1 ? "Studio Pro • Mode Cerdas" : "Studio Pro",
-    data: { intent_summary: String(p1.d.intent_summary || ""), audience: String(p1.d.audience || ""), emotion: String(p2.d.emotion || p1.d.emotion || ""), angle: String(p1.d.angle || ""), hashtags, hooks }
+    data: {
+      intent_summary: String(p1.d.intent_summary || ""),
+      audience: String(p1.d.audience || ""),
+      emotion: String(p2.d.emotion || p1.d.emotion || ""),
+      angle: String(p1.d.angle || ""),
+      hashtags,
+      hooks
+    }
   });
 };
 // === AKHIR FILE ===
