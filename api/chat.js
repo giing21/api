@@ -1,4 +1,4 @@
-// api/chat.js — v6 Stealth Guard + Context & Caption Variation Engine
+// api/chat.js — v9 Stress-Tested (Smart Early-Return + Strict Object Guard)
 const ORIGIN_OK = /^https?:\/\/(www\.)?giing\.mobie\.in$/i;
 const GUARD = "gng-hk-26";
 const NICHE_OK = new Set(["umum", "jualan", "edukasi", "gaming", "cerita"]);
@@ -22,7 +22,7 @@ function checkGuard(ip, fp) {
   return null;
 }
 
-async function postJSON(url, headers, body, ms = 6800) {
+async function postJSON(url, headers, body, ms = 6200) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), ms);
   try {
@@ -49,14 +49,35 @@ function parseJ(raw) {
 
 const toTagArr = v => Array.isArray(v) ? v : typeof v === "string" ? v.split(/[\s,]+/).filter(Boolean) : [];
 
+function raceCollab(tasks, graceMs = 1600, maxMs = 6600) {
+  return new Promise(resolve => {
+    const wins = [];
+    let done = 0, settled = false, graceT = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true; clearTimeout(graceT); clearTimeout(hardT);
+      resolve(wins);
+    };
+    const hardT = setTimeout(finish, maxMs);
+    tasks.forEach(p => p.then(v => {
+      wins.push(v);
+      if (wins.length >= 2) finish();
+      else if (!graceT) graceT = setTimeout(finish, graceMs);
+    }).catch(() => {}).finally(() => {
+      done++;
+      if (done >= tasks.length) finish();
+    }));
+  });
+}
+
 async function runA(p) {
   const k = process.env.GEMINI_API_KEY; if (!k) throw new Error("0");
-  for (const [m, nt, ms] of [["gemini-2.5-flash", 1, 5000], ["gemini-2.0-flash", 0, 2400]]) {
+  for (const [m, nt, ms] of [["gemini-2.5-flash", 1, 4400], ["gemini-2.0-flash", 0, 2100]]) {
     try {
       const g = { temperature: 0.82, maxOutputTokens: 2400, responseMimeType: "application/json" };
       if (nt) g.thinkingConfig = { thinkingBudget: 0 };
       const d = await postJSON(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${k}`, {}, {
-        contents: [{ parts: [{ text: "Kamu Creative Director konten media sosial Indonesia. Pahami konteks Inggris/Indonesia dengan akurat. Balas HANYA JSON valid.\n\n" + p }] }],
+        contents: [{ parts: [{ text: "Kamu Creative Director konten media sosial Indonesia. Balas HANYA JSON valid.\n\n" + p }] }],
         generationConfig: g
       }, ms);
       return { r: "a", d: parseJ((d.candidates?.[0]?.content?.parts || []).map(x => x.text || "").join("")) };
@@ -67,7 +88,7 @@ async function runA(p) {
 
 async function runB(p) {
   const k = process.env.GROQ_API_KEY; if (!k) throw new Error("0");
-  for (const [m, ms] of [["llama-3.3-70b-versatile", 4500], ["llama-3.1-8b-instant", 2400]]) {
+  for (const [m, ms] of [["llama-3.3-70b-versatile", 4000], ["llama-3.1-8b-instant", 2100]]) {
     try {
       const d = await postJSON("https://api.groq.com/openai/v1/chat/completions", { Authorization: "Bearer " + k }, {
         model: m, temperature: 0.8, max_tokens: 2000, response_format: { type: "json_object" },
@@ -86,30 +107,24 @@ async function runC(p) {
   }, {
     model: "openrouter/free", max_tokens: 2000, temperature: 0.8,
     messages: [{ role: "system", content: "Balas HANYA JSON valid Bahasa Indonesia." }, { role: "user", content: p }]
-  }, 6800);
+  }, 6000);
   return { r: "c", d: parseJ(d.choices?.[0]?.message?.content) };
 }
 
 function buildPrompt(topic, niche, tone, plat, vibe, isCtx) {
   if (isCtx) {
     return [
-      "KONTEKS SUMBER (Pengumuman/Caption Inggris atau Indonesia):",
-      `"""\n${topic}\n"""`,
+      "KONTEKS SUMBER:", `"""\n${topic}\n"""`,
       `Target: Kategori ${niche} | Gaya ${tone} | Platform ${plat}.`,
-      "TUGAS: Pahami semua fakta penting (nama event, skin/hadiah/fitur eksklusif, tanggal, kota/lokasi, dan hashtag resmi).",
-      "Buat 5 VARIASI KONTEN Bahasa Indonesia yang berbeda sudut pandang (1. Hype & Countdown, 2. Spotlight Item/Skin/Fitur Utama, 3. Pride Lokasi/Momen Spesial, 4. Pertanyaan Komunitas/Debat, 5. Call-Out Target Fans).",
-      "ATURAN KETAT:",
-      "- 'text' = Hook lisan 9-14 kata siap ucap TTS (2.8-4.1 detik), natural, berenergi, tanpa emoji berlebihan.",
-      "- 'script' = Variasi caption/skrip lengkap siap posting ([HOOK], [CAPTION VARIASI], [CTA]) yang WAJIB mempertahankan fakta penting & hashtag resmi dari konteks sumber.",
-      "- 'hashtags' = Gabungkan semua hashtag resmi dari konteks sumber + hashtag relevan Indonesia (maks 10).",
+      "Buat 5 VARIASI KONTEN Bahasa Indonesia berbeda sudut pandang (1. Hype & Countdown, 2. Spotlight Item Utama, 3. Pride Lokasi/Momen, 4. Debat Komunitas, 5. Call-Out Fans).",
+      "ATURAN: 'text' WAJIB 9-14 kata siap ucap TTS (2.8-4.1 dtk), tanggal ditulis bahasa Indonesia (contoh: 26 Desember). 'script' = variasi caption lengkap ([HOOK], [VARIASI CAPTION SIAP POSTING]) mempertahankan fakta & hashtag resmi.",
       'Balas HANYA JSON: {"intent_summary":"...","audience":"...","emotion":"...","angle":"...","hashtags":["#tag1"],"hooks":[{"label":"...","text":"...","intonation":"...","visual":"...","script":"..."}]}'
     ].join("\n");
   }
-  const vNote = vibe === "sensory_vlog" ? "Nuansa vlog/suasana/hiburan/kuliner (JANGAN jadikan ceramah bisnis)." : "Nuansa solusi praktis/edukasi/bisnis.";
+  const vNote = vibe === "sensory_vlog" ? "Nuansa vlog/suasana/kuliner (JANGAN jadikan ceramah bisnis)." : "Nuansa solusi praktis/edukasi/bisnis.";
   return [
-    `Topik: "${topic}" | Kategori: ${niche} | Gaya: ${tone} | Platform: ${plat}`,
-    vNote,
-    "Buat 5 hook viral Bahasa Indonesia siap ucap (WAJIB 9-14 kata per hook, durasi 2.8-4.1 detik), 10 hashtag spesifik, dan skrip lengkap ([HOOK],[JEMBATAN],[ISI 3 POIN],[CTA]).",
+    `Topik: "${topic}" | Kategori: ${niche} | Gaya: ${tone} | Platform: ${plat}`, vNote,
+    "Buat 5 hook viral Bahasa Indonesia siap ucap (WAJIB 9-14 kata, 2.8-4.1 dtk), 10 hashtag spesifik, dan skrip lengkap ([HOOK],[JEMBATAN],[ISI 3 POIN],[CTA]).",
     'Balas HANYA JSON: {"intent_summary":"...","audience":"...","emotion":"...","angle":"...","hashtags":["#tag1"],"hooks":[{"label":"...","text":"...","intonation":"...","visual":"...","script":"..."}]}'
   ].join("\n");
 }
@@ -131,13 +146,7 @@ module.exports = async (req, res) => {
   if (typeof b === "string") { try { b = JSON.parse(b); } catch { b = {}; } }
   if (b.hp && String(b.hp).trim()) return res.status(400).json({ error: "Permintaan ditolak." });
 
-  const topic = String(b.topic || "")
-    .replace(/\r\n/g, "\n")
-    .replace(/[<>{}[\]`$\\]/g, " ")
-    .replace(/[ \t]+/g, " ")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-
+  const topic = String(b.topic || "").replace(/\r\n/g, "\n").replace(/[<>{}[\]`$\\]/g, " ").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
   if (topic.length < 4 || topic.length > 1200 || BAD_RE.test(topic) || /(.)\1{6,}/.test(topic)) {
     return res.status(400).json({ error: "Input tidak valid atau terdeteksi spam." });
   }
@@ -158,7 +167,7 @@ module.exports = async (req, res) => {
   if (process.env.OPENROUTER_API_KEY) tasks.push(runC(prompt));
   if (!tasks.length) return res.status(503).json({ error: "Layanan sibuk." });
 
-  const win = (await Promise.allSettled(tasks)).filter(x => x.status === "fulfilled").map(x => x.value);
+  const win = await raceCollab(tasks);
   if (!win.length) return res.status(503).json({ error: "Layanan sedang padat." });
 
   const p1 = win.find(x => x.r === "a") || win[0];
@@ -167,14 +176,15 @@ module.exports = async (req, res) => {
   for (let i = 0; i < 5; i++) {
     const x = i % 2 === 0 ? p1.d.hooks[i] : p2.d.hooks[i];
     const y = i % 2 === 0 ? p2.d.hooks[i] : p1.d.hooks[i];
-    const pick = x || y || win[0].d.hooks[i];
+    const pick = [x, y, win[0].d.hooks[i]].find(h => h && typeof h === "object" && h.text);
     if (!pick) continue;
+    const alt = (y && typeof y === "object" && y.script) ? y : null;
     hooks.push({
-      label: pick.label || `Variasi #${i + 1}`,
-      text: String(pick.text || "").trim(),
-      intonation: pick.intonation || y?.intonation || "Tekankan kata kunci awal dengan jelas.",
-      visual: pick.visual || y?.visual || "Mulai langsung pada adegan/visual paling ikonik + teks besar.",
-      script: String(y?.script || "").length > String(pick.script || "").length ? y.script : (pick.script || "")
+      label: String(pick.label || `Variasi #${i + 1}`),
+      text: String(pick.text).trim(),
+      intonation: String(pick.intonation || alt?.intonation || "Tekankan kata kunci awal dengan jelas."),
+      visual: String(pick.visual || alt?.visual || "Mulai langsung pada adegan paling ikonik + teks besar."),
+      script: String(alt?.script || "").length > String(pick.script || "").length ? String(alt.script) : String(pick.script || "")
     });
   }
   const hashtags = Array.from(new Set([...toTagArr(p1.d.hashtags), ...toTagArr(p2.d.hashtags)])).slice(0, 10);
