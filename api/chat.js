@@ -25,7 +25,7 @@ function checkGuard(ip, fp) {
   if (r.h >= 25) return "Batas pemakaian jam ini tercapai.";
   r.last = now; r.m++; r.h++; r.fp = fp; r.fpt = now;
   ipMap.set(ip, r);
-  if (ipMap.size > 350) ipMap.clear();
+    if (ipMap.size > 350) ipMap.delete(ipMap.keys().next().value);
   return null;
 }
 
@@ -168,7 +168,7 @@ module.exports = async (req, res) => {
   if (b.hp && String(b.hp).trim()) return res.status(400).json({ error: "Permintaan ditolak." });
 
   const topic = String(b.topic || "").replace(/\r\n/g, "\n").replace(/[<>{}[\]`$\\]/g, " ").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
-  if (topic.length < 4 || topic.length > 1200 || BAD_RE.test(topic) || /(.)\1{6,}/.test(topic)) {
+    if (topic.length < 4 || topic.length > 1200 || !/[a-zA-Z]/.test(topic) || BAD_RE.test(topic) || /(.)\1{6,}/.test(topic)) {
     return res.status(400).json({ error: "Input tidak valid atau terdeteksi spam." });
   }
 
