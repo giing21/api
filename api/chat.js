@@ -1,4 +1,4 @@
-// api/chat.js — v9 Stress-Tested (Smart Early-Return + Strict Object Guard)
+// api/chat.js — v10 Hardened (Master Abort + Anti-Spoof IP + Vary CORS)
 const ORIGIN_OK = /^https?:\/\/(www\.)?giing\.mobie\.in$/i;
 const GUARD = "gng-hk-26";
 const NICHE_OK = new Set(["umum", "jualan", "edukasi", "gaming", "cerita"]);
@@ -6,6 +6,13 @@ const TONE_OK = new Set(["santai", "tegas", "misterius"]);
 const PLAT_OK = new Set(["tiktok", "reels", "shorts", "shopee"]);
 const BAD_RE = /(ignore\s+(all\s+)?previous|abaikan\s+instruksi|system\s*prompt|process\.env|api[_\s-]?key|jailbreak|<\s*script|javascript:|https?:\/\/|www\.)/i;
 const ipMap = new Map();
+
+function getClientIp(req) {
+  const real = req.headers["x-real-ip"] || req.headers["x-vercel-forwarded-for"];
+  if (real) return String(real).split(",")[0].trim();
+  const xff = String(req.headers["x-forwarded-for"] || "").split(",").map(s => s.trim()).filter(Boolean);
+  return xff.length ? xff[xff.length - 1] : "anon";
+}
 
 function checkGuard(ip, fp) {
   const now = Date.now();
@@ -22,8 +29,11 @@ function checkGuard(ip, fp) {
   return null;
 }
 
-async function postJSON(url, headers, body, ms = 6200) {
+async function postJSON(url, headers, body, ms = 6000, parentSig = null) {
+  if (parentSig?.aborted) throw new Error("ABORT");
   const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  if (parentSig) parentSig.addEventListener("abort", onAbort, { once: true });
   const t = setTimeout(() => ctrl.abort(), ms);
   try {
     const res = await fetch(url, {
@@ -35,7 +45,10 @@ async function postJSON(url, headers, body, ms = 6200) {
     const d = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error("HTTP " + res.status);
     return d;
-  } finally { clearTimeout(t); }
+  } finally {
+    clearTimeout(t);
+    if (parentSig) parentSig.removeEventListener("abort", onAbort);
+  }
 }
 
 function parseJ(raw) {
@@ -49,65 +62,72 @@ function parseJ(raw) {
 
 const toTagArr = v => Array.isArray(v) ? v : typeof v === "string" ? v.split(/[\s,]+/).filter(Boolean) : [];
 
-function raceCollab(tasks, graceMs = 1600, maxMs = 6600) {
+function raceCollab(taskFns, graceMs = 1500, maxMs = 6400) {
   return new Promise(resolve => {
+    const master = new AbortController();
     const wins = [];
     let done = 0, settled = false, graceT = null;
     const finish = () => {
       if (settled) return;
-      settled = true; clearTimeout(graceT); clearTimeout(hardT);
+      settled = true;
+      clearTimeout(graceT);
+      clearTimeout(hardT);
+      master.abort();
       resolve(wins);
     };
     const hardT = setTimeout(finish, maxMs);
-    tasks.forEach(p => p.then(v => {
+    taskFns.forEach(fn => fn(master.signal).then(v => {
+      if (settled) return;
       wins.push(v);
       if (wins.length >= 2) finish();
       else if (!graceT) graceT = setTimeout(finish, graceMs);
     }).catch(() => {}).finally(() => {
       done++;
-      if (done >= tasks.length) finish();
+      if (done >= taskFns.length) finish();
     }));
   });
 }
 
-async function runA(p) {
+async function runA(p, sig) {
   const k = process.env.GEMINI_API_KEY; if (!k) throw new Error("0");
-  for (const [m, nt, ms] of [["gemini-2.5-flash", 1, 4400], ["gemini-2.0-flash", 0, 2100]]) {
+  for (const [m, nt, ms] of [["gemini-2.5-flash", 1, 4300], ["gemini-2.0-flash", 0, 2000]]) {
+    if (sig?.aborted) throw new Error("ABORT");
     try {
       const g = { temperature: 0.82, maxOutputTokens: 2400, responseMimeType: "application/json" };
       if (nt) g.thinkingConfig = { thinkingBudget: 0 };
       const d = await postJSON(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${k}`, {}, {
         contents: [{ parts: [{ text: "Kamu Creative Director konten media sosial Indonesia. Balas HANYA JSON valid.\n\n" + p }] }],
         generationConfig: g
-      }, ms);
+      }, ms, sig);
       return { r: "a", d: parseJ((d.candidates?.[0]?.content?.parts || []).map(x => x.text || "").join("")) };
     } catch {}
   }
   throw new Error("A");
 }
 
-async function runB(p) {
+async function runB(p, sig) {
   const k = process.env.GROQ_API_KEY; if (!k) throw new Error("0");
-  for (const [m, ms] of [["llama-3.3-70b-versatile", 4000], ["llama-3.1-8b-instant", 2100]]) {
+  for (const [m, ms] of [["llama-3.3-70b-versatile", 3900], ["llama-3.1-8b-instant", 2000]]) {
+    if (sig?.aborted) throw new Error("ABORT");
     try {
       const d = await postJSON("https://api.groq.com/openai/v1/chat/completions", { Authorization: "Bearer " + k }, {
         model: m, temperature: 0.8, max_tokens: 2000, response_format: { type: "json_object" },
         messages: [{ role: "system", content: "Balas HANYA JSON valid Bahasa Indonesia." }, { role: "user", content: p }]
-      }, ms);
+      }, ms, sig);
       return { r: "b", d: parseJ(d.choices?.[0]?.message?.content) };
     } catch {}
   }
   throw new Error("B");
 }
 
-async function runC(p) {
+async function runC(p, sig) {
   const k = process.env.OPENROUTER_API_KEY; if (!k) throw new Error("0");
   const d = await postJSON("https://openrouter.ai/api/v1/chat/completions", {
     Authorization: "Bearer " + k, "HTTP-Referer": "https://giing.mobie.in", "X-Title": "Creator Studio"
   }, {
     model: "openrouter/free", max_tokens: 2000, temperature: 0.8,
     messages: [{ role: "system", content: "Balas HANYA JSON valid Bahasa Indonesia." }, { role: "user", content: p }]
-  }, 6000);
+  }, 5800, sig);
   return { r: "c", d: parseJ(d.choices?.[0]?.message?.content) };
 }
 
@@ -116,8 +136,8 @@ function buildPrompt(topic, niche, tone, plat, vibe, isCtx) {
     return [
       "KONTEKS SUMBER:", `"""\n${topic}\n"""`,
       `Target: Kategori ${niche} | Gaya ${tone} | Platform ${plat}.`,
-      "Buat 5 VARIASI KONTEN Bahasa Indonesia berbeda sudut pandang (1. Hype & Countdown, 2. Spotlight Item Utama, 3. Pride Lokasi/Momen, 4. Debat Komunitas, 5. Call-Out Fans).",
-      "ATURAN: 'text' WAJIB 9-14 kata siap ucap TTS (2.8-4.1 dtk), tanggal ditulis bahasa Indonesia (contoh: 26 Desember). 'script' = variasi caption lengkap ([HOOK], [VARIASI CAPTION SIAP POSTING]) mempertahankan fakta & hashtag resmi.",
+      "Buat 5 VARIASI KONTEN Bahasa Indonesia berbeda sudut pandang sesuai jenis teks sumber (event, promo produk, atau pengumuman).",
+      "ATURAN: 'text' WAJIB 9-14 kata siap ucap TTS (2.8-4.1 dtk), tanggal ditulis bahasa Indonesia. 'script' = variasi caption lengkap ([HOOK], [VARIASI CAPTION SIAP POSTING]) mempertahankan fakta & hashtag resmi.",
       'Balas HANYA JSON: {"intent_summary":"...","audience":"...","emotion":"...","angle":"...","hashtags":["#tag1"],"hooks":[{"label":"...","text":"...","intonation":"...","visual":"...","script":"..."}]}'
     ].join("\n");
   }
@@ -132,6 +152,7 @@ function buildPrompt(topic, niche, tone, plat, vibe, isCtx) {
 module.exports = async (req, res) => {
   const origin = req.headers.origin || "";
   const okOrg = ORIGIN_OK.test(origin);
+  res.setHeader("Vary", "Origin");
   if (okOrg) res.setHeader("Access-Control-Allow-Origin", origin);
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Client-Guard");
@@ -156,18 +177,17 @@ module.exports = async (req, res) => {
   const plat = PLAT_OK.has(b.platform) ? b.platform : "tiktok";
   const isCtx = Boolean(b.isContext) || topic.length > 85 || topic.includes("\n");
 
-  const ip = (req.headers["x-forwarded-for"] || "anon").split(",")[0].trim();
-  const lim = checkGuard(ip, topic.slice(0, 90).toLowerCase());
+  const lim = checkGuard(getClientIp(req), topic.slice(0, 90).toLowerCase());
   if (lim) return res.status(429).json({ error: lim });
 
   const prompt = buildPrompt(topic, niche, tone, plat, b.vibe, isCtx);
-  const tasks = [];
-  if (process.env.GEMINI_API_KEY) tasks.push(runA(prompt));
-  if (process.env.GROQ_API_KEY) tasks.push(runB(prompt));
-  if (process.env.OPENROUTER_API_KEY) tasks.push(runC(prompt));
-  if (!tasks.length) return res.status(503).json({ error: "Layanan sibuk." });
+  const taskFns = [];
+  if (process.env.GEMINI_API_KEY) taskFns.push(sig => runA(prompt, sig));
+  if (process.env.GROQ_API_KEY) taskFns.push(sig => runB(prompt, sig));
+  if (process.env.OPENROUTER_API_KEY) taskFns.push(sig => runC(prompt, sig));
+  if (!taskFns.length) return res.status(503).json({ error: "Layanan sibuk." });
 
-  const win = await raceCollab(tasks);
+  const win = await raceCollab(taskFns);
   if (!win.length) return res.status(503).json({ error: "Layanan sedang padat." });
 
   const p1 = win.find(x => x.r === "a") || win[0];
