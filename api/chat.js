@@ -1,9 +1,16 @@
-// api/chat.js — v10 Hardened (Master Abort + Anti-Spoof IP + Vary CORS)
+// api/chat.js — v13 Hardened (Master Abort + Goal Absorber + Trend Context)
 const ORIGIN_OK = /^https?:\/\/(www\.)?giing\.mobie\.in$/i;
 const GUARD = "gng-hk-26";
 const NICHE_OK = new Set(["umum", "jualan", "edukasi", "gaming", "cerita"]);
 const TONE_OK = new Set(["santai", "tegas", "misterius"]);
 const PLAT_OK = new Set(["tiktok", "reels", "shorts", "shopee"]);
+const GOAL_MAP = {
+  jual_konversi: "Fokus konversi/penjualan: sorot masalah nyata, bukti manfaat, urgensi, dan CTA tanya/checkout natural.",
+  edukasi_otoritas: "Fokus edukasi & tombol Save: berikan celah tak terduga, 3 langkah konkret, dan CTA simpan video.",
+  viral_debat: "Fokus jangkauan FYP & komentar ramai: pakai sudut pandang tajam/prediksi dan CTA pancing debat sehat.",
+  hiburan_relatable: "Fokus storytelling/POV & Share: pakai bahasa sensorik jujur, suasana hidup, tanpa gaya ceramah bisnis.",
+  re_engagement: "Fokus menyelamatkan video sepi: buang intro basi, langsung lempar konflik di 2 detik awal untuk re-upload."
+};
 const BAD_RE = /(ignore\s+(all\s+)?previous|abaikan\s+instruksi|system\s*prompt|process\.env|api[_\s-]?key|jailbreak|<\s*script|javascript:|https?:\/\/|www\.)/i;
 const ipMap = new Map();
 
@@ -25,7 +32,7 @@ function checkGuard(ip, fp) {
   if (r.h >= 25) return "Batas pemakaian jam ini tercapai.";
   r.last = now; r.m++; r.h++; r.fp = fp; r.fpt = now;
   ipMap.set(ip, r);
-    if (ipMap.size > 350) ipMap.delete(ipMap.keys().next().value);
+  if (ipMap.size > 350) ipMap.delete(ipMap.keys().next().value);
   return null;
 }
 
@@ -69,11 +76,8 @@ function raceCollab(taskFns, graceMs = 1500, maxMs = 6400) {
     let done = 0, settled = false, graceT = null;
     const finish = () => {
       if (settled) return;
-      settled = true;
-      clearTimeout(graceT);
-      clearTimeout(hardT);
-      master.abort();
-      resolve(wins);
+      settled = true; clearTimeout(graceT); clearTimeout(hardT);
+      master.abort(); resolve(wins);
     };
     const hardT = setTimeout(finish, maxMs);
     taskFns.forEach(fn => fn(master.signal).then(v => {
@@ -81,10 +85,7 @@ function raceCollab(taskFns, graceMs = 1500, maxMs = 6400) {
       wins.push(v);
       if (wins.length >= 2) finish();
       else if (!graceT) graceT = setTimeout(finish, graceMs);
-    }).catch(() => {}).finally(() => {
-      done++;
-      if (done >= taskFns.length) finish();
-    }));
+    }).catch(() => {}).finally(() => { done++; if (done >= taskFns.length) finish(); }));
   });
 }
 
@@ -96,7 +97,7 @@ async function runA(p, sig) {
       const g = { temperature: 0.82, maxOutputTokens: 2400, responseMimeType: "application/json" };
       if (nt) g.thinkingConfig = { thinkingBudget: 0 };
       const d = await postJSON(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${k}`, {}, {
-        contents: [{ parts: [{ text: "Kamu Creative Director konten media sosial Indonesia. Balas HANYA JSON valid.\n\n" + p }] }],
+        contents: [{ parts: [{ text: "Kamu Creative Director konten media sosial Indonesia. Serap tujuan asli pengguna dan balas HANYA JSON valid.\n\n" + p }] }],
         generationConfig: g
       }, ms, sig);
       return { r: "a", d: parseJ((d.candidates?.[0]?.content?.parts || []).map(x => x.text || "").join("")) };
@@ -131,22 +132,26 @@ async function runC(p, sig) {
   return { r: "c", d: parseJ(d.choices?.[0]?.message?.content) };
 }
 
-function buildPrompt(topic, niche, tone, plat, vibe, isCtx) {
+function buildPrompt(topic, niche, tone, plat, vibe, isCtx, goalKey, trendCtx) {
+  const goalHint = GOAL_MAP[goalKey] || "Serap tujuan paling relevan dari input pengguna agar hasil langsung siap pakai.";
+  const trLine = trendCtx ? `Konteks tren ramai hari ini yang terkait: "${trendCtx}".` : "";
   if (isCtx) {
     return [
       "KONTEKS SUMBER:", `"""\n${topic}\n"""`,
       `Target: Kategori ${niche} | Gaya ${tone} | Platform ${plat}.`,
-      "Buat 5 VARIASI KONTEN Bahasa Indonesia berbeda sudut pandang sesuai jenis teks sumber (event, promo produk, atau pengumuman).",
-      "ATURAN: 'text' WAJIB 9-14 kata siap ucap TTS (2.8-4.1 dtk), tanggal ditulis bahasa Indonesia. 'script' = variasi caption lengkap ([HOOK], [VARIASI CAPTION SIAP POSTING]) mempertahankan fakta & hashtag resmi.",
+      `Tujuan Pengguna: ${goalHint}`, trLine,
+      "Buat 5 VARIASI KONTEN Bahasa Indonesia berbeda sudut pandang sesuai konteks & tujuan pengguna.",
+      "ATURAN: 'text' WAJIB 9-14 kata siap ucap TTS (2.8-4.1 dtk), tanggal bahasa Indonesia. 'script' = variasi caption lengkap ([HOOK], [VARIASI CAPTION SIAP POSTING]) mempertahankan fakta & hashtag resmi.",
       'Balas HANYA JSON: {"intent_summary":"...","audience":"...","emotion":"...","angle":"...","hashtags":["#tag1"],"hooks":[{"label":"...","text":"...","intonation":"...","visual":"...","script":"..."}]}'
-    ].join("\n");
+    ].filter(Boolean).join("\n");
   }
   const vNote = vibe === "sensory_vlog" ? "Nuansa vlog/suasana/kuliner (JANGAN jadikan ceramah bisnis)." : "Nuansa solusi praktis/edukasi/bisnis.";
   return [
-    `Topik: "${topic}" | Kategori: ${niche} | Gaya: ${tone} | Platform: ${plat}`, vNote,
+    `Topik: "${topic}" | Kategori: ${niche} | Gaya: ${tone} | Platform: ${plat}`,
+    `Tujuan Pengguna: ${goalHint}`, vNote, trLine,
     "Buat 5 hook viral Bahasa Indonesia siap ucap (WAJIB 9-14 kata, 2.8-4.1 dtk), 10 hashtag spesifik, dan skrip lengkap ([HOOK],[JEMBATAN],[ISI 3 POIN],[CTA]).",
     'Balas HANYA JSON: {"intent_summary":"...","audience":"...","emotion":"...","angle":"...","hashtags":["#tag1"],"hooks":[{"label":"...","text":"...","intonation":"...","visual":"...","script":"..."}]}'
-  ].join("\n");
+  ].filter(Boolean).join("\n");
 }
 
 module.exports = async (req, res) => {
@@ -168,19 +173,21 @@ module.exports = async (req, res) => {
   if (b.hp && String(b.hp).trim()) return res.status(400).json({ error: "Permintaan ditolak." });
 
   const topic = String(b.topic || "").replace(/\r\n/g, "\n").replace(/[<>{}[\]`$\\]/g, " ").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
-    if (topic.length < 4 || topic.length > 1200 || !/[a-zA-Z]/.test(topic) || BAD_RE.test(topic) || /(.)\1{6,}/.test(topic)) {
+  if (topic.length < 4 || topic.length > 1200 || !/[a-zA-Z]/.test(topic) || BAD_RE.test(topic) || /(.)\1{6,}/.test(topic)) {
     return res.status(400).json({ error: "Input tidak valid atau terdeteksi spam." });
   }
 
   const niche = NICHE_OK.has(b.niche) ? b.niche : "umum";
   const tone = TONE_OK.has(b.tone) ? b.tone : "santai";
   const plat = PLAT_OK.has(b.platform) ? b.platform : "tiktok";
+  const goalKey = Object.prototype.hasOwnProperty.call(GOAL_MAP, b.goal) ? b.goal : "";
+  const trendCtx = String(b.trendCtx || "").replace(/[<>{}[\]`$\\]/g, "").replace(/\s+/g, " ").trim().slice(0, 110);
   const isCtx = Boolean(b.isContext) || topic.length > 85 || topic.includes("\n");
 
   const lim = checkGuard(getClientIp(req), topic.slice(0, 90).toLowerCase());
   if (lim) return res.status(429).json({ error: lim });
 
-  const prompt = buildPrompt(topic, niche, tone, plat, b.vibe, isCtx);
+  const prompt = buildPrompt(topic, niche, tone, plat, b.vibe, isCtx, goalKey, trendCtx);
   const taskFns = [];
   if (process.env.GEMINI_API_KEY) taskFns.push(sig => runA(prompt, sig));
   if (process.env.GROQ_API_KEY) taskFns.push(sig => runB(prompt, sig));
