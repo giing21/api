@@ -209,9 +209,10 @@ module.exports = async (req, res) => {
 
   const win = await raceCollab(taskFns);
   if (!win.length) {
-    console.error("CHAT_503", errs.join("|"));
-    return res.status(503).json({ error: "Layanan sedang padat." });
-  }
+  const st = `K:${process.env.GEMINI_API_KEY ? 1 : 0}${process.env.GROQ_API_KEY ? 1 : 0}${process.env.OPENROUTER_API_KEY ? 1 : 0} ${errs.join("|")}`;
+  console.error("CHAT_503", st);
+  return res.status(503).json({ error: "Layanan sedang padat. [" + st + "]" });
+}
 
   const p1 = win.find(x => x.r === "a") || win[0];
   const p2 = win.find(x => x.r !== p1.r) || p1;
