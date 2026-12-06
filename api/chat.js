@@ -118,7 +118,7 @@ async function runA(p, sig, errs) {
 }
 
 async function runB(p, sig, errs) {
-  const k = process.env.GROQ_API_KEY; if (!k) throw new Error("0");
+  const k = (process.env.GROQ_API_KEY || "").trim();
   for (const [m, ms] of [["llama-3.3-70b-versatile", 5000], ["llama-3.1-8b-instant", 3000]]) {
     if (sig?.aborted) throw new Error("AB");
     try {
