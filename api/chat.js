@@ -282,10 +282,10 @@ module.exports = async (req, res) => {
   if (!taskFns.length) return res.status(503).json({ error: "Layanan sibuk." });
 
   const win = await raceCollab(taskFns);
-  if (!win.length) {
+    if (!win.length) {
     const st = `K:${kA ? 1 : 0}${kB ? 1 : 0}${kC ? 1 : 0} ${errs.slice(0, 6).join("|")}`;
     console.error("CHAT_503", st);
-    return res.status(503).json({ error: "Layanan sedang padat. [" + st + "]" });
+    return res.status(503).json({ error: "Layanan sedang padat. Coba beberapa detik lagi." });
   }
 
   const p1 = win.find(x => x.r === "a") || win[0];
