@@ -1,4 +1,4 @@
-// api/chat.js — v17 Fast-JSON + 8.2s Safe Budget + Multi-Fallback
+// api/chat.js — v18 Auto-Model Groq + Fast-JSON + 8.2s Safe Budget
 const ORIGIN_OK = /^https?:\/\/(www\.)?giing\.mobie\.in$/i;
 const GUARD = "gng-hk-26";
 const NICHE_OK = new Set(["umum", "jualan", "edukasi", "gaming", "cerita"]);
@@ -13,6 +13,7 @@ const GOAL_MAP = {
 };
 const BAD_RE = /(ignore\s+(all\s+)?previous|abaikan\s+instruksi|system\s*prompt|process\.env|api[_\s-]?key|jailbreak|<\s*script|javascript:|https?:\/\/|www\.)/i;
 const ipMap = new Map();
+let cachedGroqModel = "";
 
 function getClientIp(req) {
   const real = req.headers["x-real-ip"] || req.headers["x-vercel-forwarded-for"];
@@ -51,7 +52,10 @@ async function postJSON(url, headers, body, ms, parentSig) {
       signal: ctrl.signal
     });
     const d = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error("H" + res.status);
+    if (!res.ok) {
+      const em = String(d?.error?.code || d?.error?.message || "").replace(/\s+/g, " ").slice(0, 26);
+      throw new Error("H" + res.status + (em ? ":" + em : ""));
+    }
     return d;
   } catch (e) {
     if (localTO) throw new Error("TO");
@@ -64,7 +68,7 @@ async function postJSON(url, headers, body, ms, parentSig) {
 }
 
 function parseJ(raw) {
-  const c = String(raw || "").replace(/```json|```/gi, "").trim();
+  const c = String(raw || "").replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/```json|```/gi, "").trim();
   const s = c.indexOf("{"), e = c.lastIndexOf("}");
   if (s < 0 || e < 0) throw new Error("NOJ");
   let slice = c.slice(s, e + 1), o;
@@ -99,8 +103,30 @@ function raceCollab(taskFns, graceMs = 1400, maxMs = 8200) {
   });
 }
 
+async function findGroqModel(k, sig) {
+  if (cachedGroqModel) return cachedGroqModel;
+  const ctrl = new AbortController();
+  const onAb = () => ctrl.abort();
+  if (sig) sig.addEventListener("abort", onAb, { once: true });
+  const t = setTimeout(() => ctrl.abort(), 2400);
+  try {
+    const r = await fetch("https://api.groq.com/openai/v1/models", {
+      headers: { Authorization: "Bearer " + k },
+      signal: ctrl.signal
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !Array.isArray(j.data)) return "";
+    const skip = /(whisper|tts|guard|embed|playai|orpheus|safeguard|moderation|audio|speech|compound)/i;
+    const ok = j.data.filter(x => x && x.id && x.active !== false && !skip.test(x.id)).map(x => x.id);
+    const pick = ok.find(id => /llama-3\.3|llama-4|llama-3\.1-8b|gpt-oss|qwen/i.test(id)) || ok.find(id => /llama/i.test(id)) || ok[0] || "";
+    if (pick) cachedGroqModel = pick;
+    return pick;
+  } catch { return ""; }
+  finally { clearTimeout(t); if (sig) sig.removeEventListener("abort", onAb); }
+}
+
 async function runA(p, sig, errs) {
-  const k = process.env.GEMINI_API_KEY; if (!k) throw new Error("0");
+  const k = (process.env.GEMINI_API_KEY || "").trim(); if (!k) throw new Error("0");
   const list = [["gemini-2.5-flash", 1, 5600], ["gemini-2.5-flash-lite", 0, 3200], ["gemini-2.0-flash", 0, 2600]];
   for (const [m, nt, ms] of list) {
     if (sig?.aborted) throw new Error("AB");
@@ -118,22 +144,46 @@ async function runA(p, sig, errs) {
 }
 
 async function runB(p, sig, errs) {
-  const k = (process.env.GROQ_API_KEY || "").trim();
-  for (const [m, ms] of [["llama-3.3-70b-versatile", 5000], ["llama-3.1-8b-instant", 3000]]) {
+  const k = (process.env.GROQ_API_KEY || "").trim(); if (!k) throw new Error("0");
+  const tried = new Set();
+  const callGroq = async (m, ms, useJson) => {
+    tried.add(m);
+    const body = {
+      model: m, temperature: 0.78, max_tokens: 1600,
+      messages: [{ role: "system", content: "Balas HANYA JSON valid Bahasa Indonesia ringkas." }, { role: "user", content: p }]
+    };
+    if (useJson) body.response_format = { type: "json_object" };
+    const d = await postJSON("https://api.groq.com/openai/v1/chat/completions", { Authorization: "Bearer " + k }, body, ms, sig);
+    return { r: "b", d: parseJ(d.choices?.[0]?.message?.content) };
+  };
+
+  const list = cachedGroqModel
+    ? [[cachedGroqModel, 5200, false]]
+    : [["llama-3.3-70b-versatile", 4400, true], ["llama-3.1-8b-instant", 3000, true]];
+
+  let saw404 = false;
+  for (const [m, ms, jm] of list) {
     if (sig?.aborted) throw new Error("AB");
-    try {
-      const d = await postJSON("https://api.groq.com/openai/v1/chat/completions", { Authorization: "Bearer " + k }, {
-        model: m, temperature: 0.78, max_tokens: 1600, response_format: { type: "json_object" },
-        messages: [{ role: "system", content: "Balas HANYA JSON valid Bahasa Indonesia ringkas." }, { role: "user", content: p }]
-      }, ms, sig);
-      return { r: "b", d: parseJ(d.choices?.[0]?.message?.content) };
-    } catch (e) { errs.push("B:" + (e?.message || "E")); }
+    try { return await callGroq(m, ms, jm); }
+    catch (e) {
+      const msg = e?.message || "E";
+      errs.push("B:" + msg);
+      if (msg.startsWith("H404")) saw404 = true;
+    }
+  }
+  if (saw404 && !sig?.aborted) {
+    cachedGroqModel = "";
+    const autoM = await findGroqModel(k, sig);
+    if (autoM && !tried.has(autoM)) {
+      try { return await callGroq(autoM, 4200, false); }
+      catch (e) { errs.push("B-auto:" + (e?.message || "E")); }
+    } else if (!autoM) errs.push("B:no-active-model");
   }
   throw new Error("B");
 }
 
 async function runC(p, sig, errs) {
-  const k = process.env.OPENROUTER_API_KEY; if (!k) throw new Error("0");
+  const k = (process.env.OPENROUTER_API_KEY || "").trim(); if (!k) throw new Error("0");
   try {
     const d = await postJSON("https://openrouter.ai/api/v1/chat/completions", {
       Authorization: "Bearer " + k, "HTTP-Referer": "https://giing.mobie.in", "X-Title": "Creator Studio"
@@ -201,18 +251,21 @@ module.exports = async (req, res) => {
   if (lim) return res.status(429).json({ error: lim });
 
   const prompt = buildPrompt(topic, niche, tone, plat, b.vibe, isCtx, goalKey, trendCtx);
+  const kA = (process.env.GEMINI_API_KEY || "").trim();
+  const kB = (process.env.GROQ_API_KEY || "").trim();
+  const kC = (process.env.OPENROUTER_API_KEY || "").trim();
   const errs = [], taskFns = [];
-  if (process.env.GEMINI_API_KEY) taskFns.push(sig => runA(prompt, sig, errs));
-  if (process.env.GROQ_API_KEY) taskFns.push(sig => runB(prompt, sig, errs));
-  if (process.env.OPENROUTER_API_KEY) taskFns.push(sig => runC(prompt, sig, errs));
+  if (kA) taskFns.push(sig => runA(prompt, sig, errs));
+  if (kB) taskFns.push(sig => runB(prompt, sig, errs));
+  if (kC) taskFns.push(sig => runC(prompt, sig, errs));
   if (!taskFns.length) return res.status(503).json({ error: "Layanan sibuk." });
 
   const win = await raceCollab(taskFns);
   if (!win.length) {
-  const st = `K:${process.env.GEMINI_API_KEY ? 1 : 0}${process.env.GROQ_API_KEY ? 1 : 0}${process.env.OPENROUTER_API_KEY ? 1 : 0} ${errs.join("|")}`;
-  console.error("CHAT_503", st);
-  return res.status(503).json({ error: "Layanan sedang padat. [" + st + "]" });
-}
+    const st = `K:${kA ? 1 : 0}${kB ? 1 : 0}${kC ? 1 : 0} ${errs.join("|")}`;
+    console.error("CHAT_503", st);
+    return res.status(503).json({ error: "Layanan sedang padat. [" + st + "]" });
+  }
 
   const p1 = win.find(x => x.r === "a") || win[0];
   const p2 = win.find(x => x.r !== p1.r) || p1;
