@@ -1,4 +1,4 @@
-// api/chat.js — v18 Auto-Model Groq + Fast-JSON + 8.2s Safe Budget
+// api/chat.js — v19 Live Auto-Model (Gemini + Groq) + Multi-Retry 429
 const ORIGIN_OK = /^https?:\/\/(www\.)?giing\.mobie\.in$/i;
 const GUARD = "gng-hk-26";
 const NICHE_OK = new Set(["umum", "jualan", "edukasi", "gaming", "cerita"]);
@@ -13,7 +13,7 @@ const GOAL_MAP = {
 };
 const BAD_RE = /(ignore\s+(all\s+)?previous|abaikan\s+instruksi|system\s*prompt|process\.env|api[_\s-]?key|jailbreak|<\s*script|javascript:|https?:\/\/|www\.)/i;
 const ipMap = new Map();
-let cachedGroqModel = "";
+let gemCache = [], groqCache = [];
 
 function getClientIp(req) {
   const real = req.headers["x-real-ip"] || req.headers["x-vercel-forwarded-for"];
@@ -37,24 +37,19 @@ function checkGuard(ip, fp) {
   return null;
 }
 
-async function postJSON(url, headers, body, ms, parentSig) {
+async function fetchJ(url, opts, ms, parentSig) {
   if (parentSig?.aborted) throw new Error("AB");
   const ctrl = new AbortController();
   let localTO = false;
-  const onAbort = () => ctrl.abort();
-  if (parentSig) parentSig.addEventListener("abort", onAbort, { once: true });
+  const onAb = () => ctrl.abort();
+  if (parentSig) parentSig.addEventListener("abort", onAb, { once: true });
   const t = setTimeout(() => { localTO = true; ctrl.abort(); }, ms);
   try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...headers },
-      body: JSON.stringify(body),
-      signal: ctrl.signal
-    });
+    const res = await fetch(url, { ...opts, signal: ctrl.signal });
     const d = await res.json().catch(() => ({}));
     if (!res.ok) {
-      const em = String(d?.error?.code || d?.error?.message || "").replace(/\s+/g, " ").slice(0, 26);
-      throw new Error("H" + res.status + (em ? ":" + em : ""));
+      const code = typeof d?.error?.code === "string" ? d.error.code : (d?.error?.status || d?.error?.message || "");
+      throw new Error("H" + res.status + (code ? ":" + String(code).replace(/\s+/g, " ").slice(0, 22) : ""));
     }
     return d;
   } catch (e) {
@@ -63,7 +58,7 @@ async function postJSON(url, headers, body, ms, parentSig) {
     throw e;
   } finally {
     clearTimeout(t);
-    if (parentSig) parentSig.removeEventListener("abort", onAbort);
+    if (parentSig) parentSig.removeEventListener("abort", onAb);
   }
 }
 
@@ -73,17 +68,15 @@ function parseJ(raw) {
   if (s < 0 || e < 0) throw new Error("NOJ");
   let slice = c.slice(s, e + 1), o;
   try { o = JSON.parse(slice); }
-  catch {
-    slice = slice.replace(/,\s*([}\]])/g, "$1");
-    o = JSON.parse(slice);
-  }
+  catch { o = JSON.parse(slice.replace(/,\s*([}\]])/g, "$1")); }
   if (!Array.isArray(o.hooks) || o.hooks.length < 3) throw new Error("SHORT");
   return o;
 }
 
 const toTagArr = v => Array.isArray(v) ? v : typeof v === "string" ? v.split(/[\s,]+/).filter(Boolean) : [];
+const shortId = id => String(id || "").split("/").pop().slice(0, 14);
 
-function raceCollab(taskFns, graceMs = 1400, maxMs = 8200) {
+function raceCollab(taskFns, graceMs = 1400, maxMs = 8400) {
   return new Promise(resolve => {
     const master = new AbortController();
     const wins = [];
@@ -103,94 +96,122 @@ function raceCollab(taskFns, graceMs = 1400, maxMs = 8200) {
   });
 }
 
-async function findGroqModel(k, sig) {
-  if (cachedGroqModel) return cachedGroqModel;
-  const ctrl = new AbortController();
-  const onAb = () => ctrl.abort();
-  if (sig) sig.addEventListener("abort", onAb, { once: true });
-  const t = setTimeout(() => ctrl.abort(), 2400);
+async function listGemModels(k, sig, errs) {
+  if (gemCache.length) return gemCache;
   try {
-    const r = await fetch("https://api.groq.com/openai/v1/models", {
-      headers: { Authorization: "Bearer " + k },
-      signal: ctrl.signal
-    });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok || !Array.isArray(j.data)) return "";
-    const skip = /(whisper|tts|guard|embed|playai|orpheus|safeguard|moderation|audio|speech|compound)/i;
-    const ok = j.data.filter(x => x && x.id && x.active !== false && !skip.test(x.id)).map(x => x.id);
-    const pick = ok.find(id => /llama-3\.3|llama-4|llama-3\.1-8b|gpt-oss|qwen/i.test(id)) || ok.find(id => /llama/i.test(id)) || ok[0] || "";
-    if (pick) cachedGroqModel = pick;
-    return pick;
-  } catch { return ""; }
-  finally { clearTimeout(t); if (sig) sig.removeEventListener("abort", onAb); }
+    const j = await fetchJ(`https://generativelanguage.googleapis.com/v1beta/models?key=${k}`, { method: "GET" }, 2600, sig);
+    const skip = /(embed|imagen|veo|tts|audio|live|aqa|bison|gecko|robotics|computer|research|image|vision|dialog|native)/i;
+    const rank = id => {
+      let s = /^gemini-/i.test(id) ? 50 : 10;
+      if (/flash-lite/i.test(id)) s += 38;
+      else if (/flash/i.test(id)) s += 32;
+      if (/gemini-3/i.test(id)) s += 24;
+      else if (/gemini-2\.5/i.test(id)) s += 20;
+      else if (/flash-latest/i.test(id)) s += 18;
+      if (/pro/i.test(id)) s -= 12;
+      if (/preview|exp/i.test(id)) s -= 4;
+      return s;
+    };
+    const ok = (j.models || [])
+      .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes("generateContent"))
+      .map(m => String(m.name || "").replace(/^models\//, ""))
+      .filter(id => id && !skip.test(id))
+      .sort((a, b) => rank(b) - rank(a));
+    if (ok.length) gemCache = ok.slice(0, 5);
+    else errs.push("A-list:empty");
+  } catch (e) { errs.push("A-list:" + (e?.message || "E")); }
+  return gemCache;
+}
+
+async function listGroqModels(k, sig, errs) {
+  if (groqCache.length) return groqCache;
+  try {
+    const j = await fetchJ("https://api.groq.com/openai/v1/models", {
+      method: "GET", headers: { Authorization: "Bearer " + k }
+    }, 2400, sig);
+    const skip = /(whisper|tts|guard|embed|playai|orpheus|safeguard|moderation|audio|speech|compound|llava|vision-preview)/i;
+    const rank = id => {
+      let s = 10;
+      if (/8b-instant/i.test(id)) s += 45;
+      if (/scout/i.test(id)) s += 38;
+      if (/llama-4/i.test(id)) s += 30;
+      if (/llama-3\.3/i.test(id)) s += 26;
+      if (/qwen/i.test(id)) s += 22;
+      if (/gpt-oss-20b/i.test(id)) s += 20;
+      if (/llama/i.test(id)) s += 12;
+      if (/120b|70b/i.test(id)) s -= 4;
+      return s;
+    };
+    const ok = (j.data || [])
+      .filter(x => x && x.id && x.active !== false && !skip.test(x.id))
+      .map(x => x.id)
+      .sort((a, b) => rank(b) - rank(a));
+    if (ok.length) groqCache = ok.slice(0, 6);
+    else errs.push("B-list:empty");
+  } catch (e) { errs.push("B-list:" + (e?.message || "E")); }
+  return groqCache;
 }
 
 async function runA(p, sig, errs) {
   const k = (process.env.GEMINI_API_KEY || "").trim(); if (!k) throw new Error("0");
-  const list = [["gemini-2.5-flash", 1, 5600], ["gemini-2.5-flash-lite", 0, 3200], ["gemini-2.0-flash", 0, 2600]];
-  for (const [m, nt, ms] of list) {
+  const models = await listGemModels(k, sig, errs);
+  for (const m of models.slice(0, 3)) {
     if (sig?.aborted) throw new Error("AB");
     try {
-      const g = { temperature: 0.78, maxOutputTokens: 1700, responseMimeType: "application/json" };
-      if (nt) g.thinkingConfig = { thinkingBudget: 0 };
-      const d = await postJSON(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${k}`, {}, {
-        contents: [{ parts: [{ text: "Creative Director konten Indonesia. Balas HANYA JSON valid ringkas.\n\n" + p }] }],
-        generationConfig: g
-      }, ms, sig);
-      return { r: "a", d: parseJ((d.candidates?.[0]?.content?.parts || []).map(x => x.text || "").join("")) };
-    } catch (e) { errs.push("A:" + (e?.message || "E")); }
+      const g = { temperature: 0.78, maxOutputTokens: 1500 };
+      if (/^gemini-/i.test(m)) g.responseMimeType = "application/json";
+      if (/^gemini-2\.5-flash$/i.test(m)) g.thinkingConfig = { thinkingBudget: 0 };
+      const d = await fetchJ(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${k}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: "Creative Director konten Indonesia. Balas HANYA JSON valid ringkas.\n\n" + p }] }],
+          generationConfig: g
+        })
+      }, 4200, sig);
+      const parsed = parseJ((d.candidates?.[0]?.content?.parts || []).map(x => x.text || "").join(""));
+      gemCache = [m, ...gemCache.filter(x => x !== m)];
+      return { r: "a", d: parsed };
+    } catch (e) { errs.push(`A(${shortId(m)}):${e?.message || "E"}`); }
   }
+  gemCache = [];
   throw new Error("A");
 }
 
 async function runB(p, sig, errs) {
   const k = (process.env.GROQ_API_KEY || "").trim(); if (!k) throw new Error("0");
-  const tried = new Set();
-  const callGroq = async (m, ms, useJson) => {
-    tried.add(m);
-    const body = {
-      model: m, temperature: 0.78, max_tokens: 1600,
-      messages: [{ role: "system", content: "Balas HANYA JSON valid Bahasa Indonesia ringkas." }, { role: "user", content: p }]
-    };
-    if (useJson) body.response_format = { type: "json_object" };
-    const d = await postJSON("https://api.groq.com/openai/v1/chat/completions", { Authorization: "Bearer " + k }, body, ms, sig);
-    return { r: "b", d: parseJ(d.choices?.[0]?.message?.content) };
-  };
-
-  const list = cachedGroqModel
-    ? [[cachedGroqModel, 5200, false]]
-    : [["llama-3.3-70b-versatile", 4400, true], ["llama-3.1-8b-instant", 3000, true]];
-
-  let saw404 = false;
-  for (const [m, ms, jm] of list) {
+  const models = await listGroqModels(k, sig, errs);
+  for (const m of models.slice(0, 4)) {
     if (sig?.aborted) throw new Error("AB");
-    try { return await callGroq(m, ms, jm); }
-    catch (e) {
-      const msg = e?.message || "E";
-      errs.push("B:" + msg);
-      if (msg.startsWith("H404")) saw404 = true;
-    }
+    try {
+      const d = await fetchJ("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + k },
+        body: JSON.stringify({
+          model: m, temperature: 0.78, max_tokens: 1300,
+          messages: [{ role: "system", content: "Balas HANYA JSON valid Bahasa Indonesia ringkas." }, { role: "user", content: p }]
+        })
+      }, 3600, sig);
+      const parsed = parseJ(d.choices?.[0]?.message?.content);
+      groqCache = [m, ...groqCache.filter(x => x !== m)];
+      return { r: "b", d: parsed };
+    } catch (e) { errs.push(`B(${shortId(m)}):${e?.message || "E"}`); }
   }
-  if (saw404 && !sig?.aborted) {
-    cachedGroqModel = "";
-    const autoM = await findGroqModel(k, sig);
-    if (autoM && !tried.has(autoM)) {
-      try { return await callGroq(autoM, 4200, false); }
-      catch (e) { errs.push("B-auto:" + (e?.message || "E")); }
-    } else if (!autoM) errs.push("B:no-active-model");
-  }
+  groqCache = [];
   throw new Error("B");
 }
 
 async function runC(p, sig, errs) {
   const k = (process.env.OPENROUTER_API_KEY || "").trim(); if (!k) throw new Error("0");
   try {
-    const d = await postJSON("https://openrouter.ai/api/v1/chat/completions", {
-      Authorization: "Bearer " + k, "HTTP-Referer": "https://giing.mobie.in", "X-Title": "Creator Studio"
-    }, {
-      model: "openrouter/free", max_tokens: 1600, temperature: 0.78,
-      messages: [{ role: "system", content: "Balas HANYA JSON valid Bahasa Indonesia ringkas." }, { role: "user", content: p }]
-    }, 7400, sig);
+    const d = await fetchJ("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + k, "HTTP-Referer": "https://giing.mobie.in", "X-Title": "Creator Studio" },
+      body: JSON.stringify({
+        model: "openrouter/free", max_tokens: 1300, temperature: 0.78,
+        messages: [{ role: "system", content: "Balas HANYA JSON valid Bahasa Indonesia ringkas." }, { role: "user", content: p }]
+      })
+    }, 6800, sig);
     return { r: "c", d: parseJ(d.choices?.[0]?.message?.content) };
   } catch (e) { errs.push("C:" + (e?.message || "E")); throw new Error("C"); }
 }
@@ -262,7 +283,7 @@ module.exports = async (req, res) => {
 
   const win = await raceCollab(taskFns);
   if (!win.length) {
-    const st = `K:${kA ? 1 : 0}${kB ? 1 : 0}${kC ? 1 : 0} ${errs.join("|")}`;
+    const st = `K:${kA ? 1 : 0}${kB ? 1 : 0}${kC ? 1 : 0} ${errs.slice(0, 6).join("|")}`;
     console.error("CHAT_503", st);
     return res.status(503).json({ error: "Layanan sedang padat. [" + st + "]" });
   }
