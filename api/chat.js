@@ -1,9 +1,15 @@
-// api/chat.js — v19 Live Auto-Model (Gemini + Groq) + Multi-Retry 429
+// api/chat.js — v20 Strict Topic-Lock + Trend Relevance Gate + Auto-Model (Gemini + Groq)
 const ORIGIN_OK = /^https?:\/\/(www\.)?giing\.mobie\.in$/i;
 const GUARD = "gng-hk-26";
 const NICHE_OK = new Set(["umum", "jualan", "edukasi", "gaming", "cerita"]);
 const TONE_OK = new Set(["santai", "tegas", "misterius"]);
 const PLAT_OK = new Set(["tiktok", "reels", "shorts", "shopee"]);
+const PLAT_HINT = {
+  tiktok: "Fokus TikTok FYP: kalimat super cepat (9-13 kata), pancing komentar & tonton penuh.",
+  reels: "Fokus Instagram Reels: hook kuat & bernilai simpan (Save) serta bagikan (Share).",
+  shorts: "Fokus YouTube Shorts: langsung ke inti fakta/manfaat dalam 2 detik, dorong tonton habis & Subscribe.",
+  shopee: "Fokus Shopee Video: sorot masalah & manfaat nyata, CTA cek keranjang natural tanpa spam."
+};
 const GOAL_MAP = {
   jual_konversi: "Fokus konversi/jualan: sorot masalah, bukti manfaat, urgensi, dan CTA checkout natural.",
   edukasi_otoritas: "Fokus edukasi & Save: beri celah tak terduga, 3 poin singkat, dan CTA simpan video.",
@@ -12,8 +18,60 @@ const GOAL_MAP = {
   re_engagement: "Fokus selamatkan video sepi: buang intro basi, langsung konflik di 2 detik awal."
 };
 const BAD_RE = /(ignore\s+(all\s+)?previous|abaikan\s+instruksi|system\s*prompt|process\.env|api[_\s-]?key|jailbreak|<\s*script|javascript:|https?:\/\/|www\.)/i;
+const STOP_W = new Set([
+  "yang","dan","di","ke","dari","untuk","pada","dengan","ini","itu","adalah","atau","juga","ada",
+  "akan","bisa","tidak","nggak","gak","sudah","belum","saat","hari","malam","pagi","sore","siang",
+  "vs","match","final","finals","grand","live","coach","tim","team","game","play","juara","champion",
+  "champions","menang","kalah","laga","pertandingan","tanding","viral","terbaru","baru","tips","cara",
+  "video","review","update","jadwal","hasil","skor","info","berita","resmi","2024","2025","2026","2027",
+  "the","and","for","with","that","this","from","how","what","know","made","into","about","your","our",
+  "youtube","tiktok","reels","shorts","shopee","wib","wita","utc","jam","link","cek","tonton","nonton"
+]);
+const SPORT_RE = /\b(u-?17|u-?19|u-?20|u-?21|u-?23|sepak\s*bola|sepakbola|bola|liga|fifa|uefa|timnas|persib|persija|persebaya|arema|ajax|utrecht|stuttgart|elversberg|arsenal|liverpool|chelsea|barcelona|madrid|juventus|milan|inter|bayern|psg|manchester|gol|kiper|striker|penalti|stadion)\b/i;
+const GAME_RE = /\b(hok|honor\s*of\s*kings|hokesports|shinehok|ttg|kic|kwc|ewc|ikl|mlbb|mobile\s*legends|mpl|pubg|free\s*fire|valorant|esports?|moba|hero|jungler|roamer|midlane|farmlane|clashlane|rank|ranked|mythic|patch|meta|skin|gameplay)\b/i;
+const SELL_RE = /\b(jual|jualan|promo|diskon|cashback|checkout|keranjang|shopee|toko|dagang|pembeli|omset|laris|harga|murah|order|preorder|pre-order|cod|reseller|produk|bisnis|umkm)\b/i;
+const STORY_RE = /\b(pov|curhat|cerita|kisah|pengalaman|pulang\s*kerja|shift\s*malam|hujan\s*deras|sendirian|hidup|perjuangan|vlog|keseharian|suasana)\b/i;
+const EDU_RE = /\b(cara|kenapa|mengapa|penyebab|tips|trik|panduan|tutorial|belajar|solusi|atasi|mengatasi|fakta|rahasia|bedah|analisis)\b/i;
+
 const ipMap = new Map();
 let gemCache = [], groqCache = [];
+
+function normTokens(s) {
+  return String(s || "")
+    .toLowerCase()
+    .replace(/u-(\d{2})/g, "u$1")
+    .replace(/prancis/g, "perancis")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter(w => w.length >= 3 && !STOP_W.has(w));
+}
+
+function isTrendRelevant(topic, trendCtx) {
+  const tr = String(trendCtx || "").trim();
+  if (!tr || tr.length < 3) return false;
+  const tp = String(topic || "");
+  if (GAME_RE.test(tp) && SPORT_RE.test(tr) && !GAME_RE.test(tr)) return false;
+  if (SPORT_RE.test(tp) && GAME_RE.test(tr) && !SPORT_RE.test(tr)) return false;
+  if (SELL_RE.test(tp) && SPORT_RE.test(tr) && !SELL_RE.test(tr)) return false;
+  const tSet = new Set(normTokens(tp));
+  const trToks = Array.from(new Set(normTokens(tr)));
+  if (!tSet.size || !trToks.length) return false;
+  let overlap = 0;
+  for (const w of trToks) { if (tSet.has(w)) overlap++; }
+  if (trToks.length === 1) return overlap === 1 && trToks[0].length >= 5;
+  return overlap >= 2;
+}
+
+function detectNiche(topic, reqNiche) {
+  const req = NICHE_OK.has(reqNiche) ? reqNiche : "umum";
+  if (GAME_RE.test(topic) && (req === "umum" || req === "edukasi")) return "gaming";
+  if (req !== "umum") return req;
+  if (GAME_RE.test(topic)) return "gaming";
+  if (SELL_RE.test(topic)) return "jualan";
+  if (STORY_RE.test(topic)) return "cerita";
+  if (EDU_RE.test(topic)) return "edukasi";
+  return "umum";
+}
 
 function getClientIp(req) {
   const real = req.headers["x-real-ip"] || req.headers["x-vercel-forwarded-for"];
@@ -158,14 +216,14 @@ async function runA(p, sig, errs) {
   for (const m of models.slice(0, 3)) {
     if (sig?.aborted) throw new Error("AB");
     try {
-      const g = { temperature: 0.78, maxOutputTokens: 1500 };
+      const g = { temperature: 0.72, maxOutputTokens: 1500 };
       if (/^gemini-/i.test(m)) g.responseMimeType = "application/json";
       if (/^gemini-2\.5-flash$/i.test(m)) g.thinkingConfig = { thinkingBudget: 0 };
       const d = await fetchJ(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${k}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          contents: [{ parts: [{ text: "Creative Director konten Indonesia. Balas HANYA JSON valid ringkas.\n\n" + p }] }],
+          contents: [{ parts: [{ text: "Creative Director konten Indonesia. Patuhi 100% topik user tanpa mencampur topik luar. Balas HANYA JSON valid ringkas.\n\n" + p }] }],
           generationConfig: g
         })
       }, 4200, sig);
@@ -188,8 +246,11 @@ async function runB(p, sig, errs) {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: "Bearer " + k },
         body: JSON.stringify({
-          model: m, temperature: 0.78, max_tokens: 1300,
-          messages: [{ role: "system", content: "Balas HANYA JSON valid Bahasa Indonesia ringkas." }, { role: "user", content: p }]
+          model: m, temperature: 0.72, max_tokens: 1300,
+          messages: [
+            { role: "system", content: "Creative Director konten Indonesia. Patuhi 100% topik user tanpa mencampur topik luar. Balas HANYA JSON valid Bahasa Indonesia ringkas." },
+            { role: "user", content: p }
+          ]
         })
       }, 3600, sig);
       const parsed = parseJ(d.choices?.[0]?.message?.content);
@@ -208,8 +269,8 @@ async function runC(p, sig, errs) {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + k, "HTTP-Referer": "https://giing.mobie.in", "X-Title": "Creator Studio" },
       body: JSON.stringify({
-        model: "openrouter/free", max_tokens: 1300, temperature: 0.78,
-        messages: [{ role: "system", content: "Balas HANYA JSON valid Bahasa Indonesia ringkas." }, { role: "user", content: p }]
+        model: "openrouter/free", max_tokens: 1300, temperature: 0.72,
+        messages: [{ role: "system", content: "Balas HANYA JSON valid Bahasa Indonesia ringkas. Fokus 100% topik user." }, { role: "user", content: p }]
       })
     }, 6800, sig);
     return { r: "c", d: parseJ(d.choices?.[0]?.message?.content) };
@@ -218,26 +279,30 @@ async function runC(p, sig, errs) {
 
 function buildPrompt(topic, niche, tone, plat, vibe, isCtx, goalKey, trendCtx) {
   const gHint = GOAL_MAP[goalKey] || "Serap tujuan paling relevan agar langsung siap pakai.";
-  const trLine = trendCtx ? `Tren terkait hari ini: "${trendCtx}".` : "";
+  const pHint = PLAT_HINT[plat] || PLAT_HINT.tiktok;
+  const safeTrend = isTrendRelevant(topic, trendCtx) ? trendCtx : "";
+  const trLine = safeTrend ? `Tren relevan yang cocok: "${safeTrend}".` : "";
+  const lock = "ATURAN KETAT: 100% fokus HANYA pada topik/konteks user. DILARANG KERAS mengaitkan berita lain (misal sepak bola/U-17/artis/politik) yang tidak disebut di input. Jika input berbahasa Inggris, terjemahkan natural ke Bahasa Indonesia. Jika ada jam UTC+8, konversi akurat ke WIB (kurangi 1 jam, contoh 18:00 UTC+8 = 17:00 WIB / 18:00 WITA).";
   const schema = 'Balas HANYA JSON valid (pakai \\n untuk baris baru di script): {"intent_summary":"...","audience":"...","emotion":"...","angle":"...","hashtags":["#tag1"],"hooks":[{"label":"...","text":"...","intonation":"...","visual":"...","script":"..."}]}';
   if (isCtx) {
     return [
-      "KONTEKS:", `"""${topic}"""`,
-      `Kategori:${niche} | Gaya:${tone} | Platform:${plat} | Tujuan:${gHint}`, trLine,
-      "Buat 5 variasi konten Bahasa Indonesia beda sudut pandang. 'text'=9-14 kata siap ucap TTS (tanggal Indonesia). 'script'=padat ([HOOK]\\n...\\n[VARIASI CAPTION SIAP POSTING]\\n... + hashtag resmi). Maks 8 hashtag.",
+      "KONTEKS ASLI USER:", `"""${topic}"""`,
+      `Kategori:${niche} | Gaya:${tone} | Platform:${plat} | ${pHint}`,
+      `Tujuan:${gHint}`, trLine, lock,
+      "Buat 5 variasi konten Bahasa Indonesia beda sudut pandang yang 100% setia pada fakta konteks di atas. 'text'=9-14 kata siap ucap TTS. 'script'=padat ([HOOK]\\n...\\n[VARIASI CAPTION SIAP POSTING]\\n... + hashtag resmi). Maks 8 hashtag relevan.",
       schema
     ].filter(Boolean).join("\n");
   }
   const vNote = vibe === "sensory_vlog" ? "Nuansa vlog/suasana (bukan ceramah bisnis)." : "Nuansa solusi praktis/edukasi/bisnis.";
   return [
-    `Topik:"${topic}" | Kategori:${niche} | Gaya:${tone} | Platform:${plat}`,
-    `Tujuan:${gHint} ${vNote}`, trLine,
+    `Topik Asli User:"${topic}" | Kategori:${niche} | Gaya:${tone} | Platform:${plat} | ${pHint}`,
+    `Tujuan:${gHint} ${vNote}`, trLine, lock,
     "Buat 5 hook viral Bahasa Indonesia siap ucap (9-14 kata, 2.8-4.0 dtk), 8 hashtag spesifik, dan skrip ringkas padat ([HOOK]\\n...\\n[ISI 3 POIN]\\n...\\n[CTA]\\n...).",
     schema
   ].filter(Boolean).join("\n");
 }
 
-module.exports = async (req, res) => {
+const handler = async (req, res) => {
   const origin = req.headers.origin || "";
   const okOrg = ORIGIN_OK.test(origin);
   res.setHeader("Vary", "Origin");
@@ -248,7 +313,7 @@ module.exports = async (req, res) => {
   res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
 
   if (req.method === "OPTIONS") return res.status(200).end();
-  if (req.method === "GET") return res.status(200).json({ status: "ok" });
+  if (req.method === "GET") return res.status(200).json({ status: "ok", ver: "v20" });
   if (req.method !== "POST") return res.status(405).json({ error: "Metode tidak diizinkan." });
   if (!okOrg || req.headers["x-client-guard"] !== GUARD) return res.status(403).json({ error: "Akses ditolak." });
 
@@ -261,11 +326,12 @@ module.exports = async (req, res) => {
     return res.status(400).json({ error: "Input tidak valid atau terdeteksi spam." });
   }
 
-  const niche = NICHE_OK.has(b.niche) ? b.niche : "umum";
+  const niche = detectNiche(topic, b.niche);
   const tone = TONE_OK.has(b.tone) ? b.tone : "santai";
   const plat = PLAT_OK.has(b.platform) ? b.platform : "tiktok";
   const goalKey = Object.prototype.hasOwnProperty.call(GOAL_MAP, b.goal) ? b.goal : "";
-  const trendCtx = String(b.trendCtx || "").replace(/[<>{}[\]`$\\]/g, "").replace(/\s+/g, " ").trim().slice(0, 110);
+  const rawTrend = String(b.trendCtx || "").replace(/[<>{}[\]`$\\]/g, "").replace(/\s+/g, " ").trim().slice(0, 110);
+  const trendCtx = isTrendRelevant(topic, rawTrend) ? rawTrend : "";
   const isCtx = Boolean(b.isContext) || topic.length > 85 || topic.includes("\n");
 
   const lim = checkGuard(getClientIp(req), topic.slice(0, 90).toLowerCase());
@@ -282,7 +348,7 @@ module.exports = async (req, res) => {
   if (!taskFns.length) return res.status(503).json({ error: "Layanan sibuk." });
 
   const win = await raceCollab(taskFns);
-    if (!win.length) {
+  if (!win.length) {
     const st = `K:${kA ? 1 : 0}${kB ? 1 : 0}${kC ? 1 : 0} ${errs.slice(0, 6).join("|")}`;
     console.error("CHAT_503", st);
     return res.status(503).json({ error: "Layanan sedang padat. Coba beberapa detik lagi." });
@@ -308,6 +374,7 @@ module.exports = async (req, res) => {
   const hashtags = Array.from(new Set([...toTagArr(p1.d.hashtags), ...toTagArr(p2.d.hashtags)])).slice(0, 10);
   return res.status(200).json({
     engine: win.length > 1 ? "Studio Pro • Mode Cerdas" : "Studio Pro",
+    meta: { niche, platform: plat, trendUsed: Boolean(trendCtx) },
     data: {
       intent_summary: String(p1.d.intent_summary || ""),
       audience: String(p1.d.audience || ""),
@@ -318,4 +385,7 @@ module.exports = async (req, res) => {
     }
   });
 };
+
+handler._test = { isTrendRelevant, detectNiche, buildPrompt, BAD_RE };
+module.exports = handler;
 // === AKHIR FILE ===
